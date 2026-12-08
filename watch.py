@@ -1,20 +1,19 @@
 """
-Watch Khut.shop saree listings and alert when a chosen product goes from "Sold Out" to available.
+Watch khut.shop saree listings and alert when a chosen product goes
+from "Sold Out" to available.
 
-- Reads product slugs from watchlist.txt (the part after /produdct-details/).
+- Reads product slugs from watchlist.txt (the part after /product-details/).
 - Scans https://khut.shop/subcategory/20?page=1,2,3... until a page has no products.
 - Remembers the last status of each product in state.json.
-- On a sold out -> available change, sends one email to every address in EMAIL_TO
+- On a Sold Out -> available change, sends one email to every address in EMAIL_TO.
 
 Env vars:
-    SMTP_USER   Gmail address that sends the alert.
-    SMPT_PASS   Gmail app password
-    EMAIL_TO    recipients, comma-separated, e.g. "a@gmail.com, b@gmail.com"
-    SMTP_HOST   (default smtp.gmail.com), SMPT_PORT (default 465)
-    CATEGORY URL (default https:khut.shop/subcategory/20)
-
+  SMTP_USER   Gmail address that sends the alert
+  SMTP_PASS   Gmail app password
+  EMAIL_TO    recipients, comma-separated, e.g. "a@gmail.com,b@gmail.com"
+  SMTP_HOST (default smtp.gmail.com), SMTP_PORT (default 465)
+  CATEGORY_URL (default https://khut.shop/subcategory/20)
 """
-
 import json
 import os
 import re
@@ -23,18 +22,20 @@ import sys
 import time
 import urllib.request
 from email.message import EmailMessage
-from pathlib import Path 
+from pathlib import Path
 
 from bs4 import BeautifulSoup
 
 HERE = Path(__file__).parent
 WATCHLIST = HERE / "watchlist.txt"
-STATE = HERE /  "state.json"
+STATE = HERE / "state.json"
 CATEGORY_URL = os.environ.get("CATEGORY_URL", "https://khut.shop/subcategory/20")
 BASE = "https://khut.shop/product-details/"
 SLUG_RE = re.compile(r"/product-details/([^/?#\"']+)")
 MAX_PAGES = 30
 BUTTON_WORDS = {"view", "add to cart", "select option", "buy now", "details"}
+MIN_PRODUCTS = 20      # fewer than this means the listing didn't load properly
+FAIL_ALERT_AFTER = 10  # email after this many failed checks in a row
 
 
 def fetch(url: str) -> str:
@@ -114,9 +115,46 @@ def main() -> int:
         print("watchlist.txt is empty")
         return 0
 
+    if "--test-alert" in sys.argv:
+        notify("khut.shop watcher test", "If you got this, alerts are working.")
+
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
-    cards = scan_all()
+
+    # Health check: if the shop can't be read (blocked, down, page changed),
+    # count failed checks and email once when it has failed FAIL_ALERT_AFTER times in a row.
+    try:
+        cards = scan_all()
+        problem = None if len(cards) >= MIN_PRODUCTS else f"only found {len(cards)} products"
+    except Exception as e:
+        cards, problem = {}, f"{type(e).__name__}: {e}"
+
+    failures = state.get("_failures", 0)
+    if problem:
+        failures += 1
+        state["_failures"] = failures
+        print(f"Could not read the shop ({problem}). Failed checks in a row: {failures}")
+        if failures == FAIL_ALERT_AFTER:
+            notify(
+                "khut.shop watcher can't read the shop",
+                f"The last {failures} checks failed. Latest error: {problem}\n\n"
+                "Restock alerts won't arrive until this is fixed. If it says 403 or 429, "
+                "the shop may be blocking GitHub; try checking less often.\n"
+                "You'll get another email when it's working again.",
+            )
+        STATE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        return 1
+    if failures >= FAIL_ALERT_AFTER:
+        notify("khut.shop watcher is working again", f"Reading the shop again after {failures} failed checks.")
+    state["_failures"] = 0
     print(f"Scanned {len(cards)} products")
+
+    # Match watchlist entries ignoring case and treating spaces as hyphens,
+    # so "Chitrango" or "Rajkonna kalo" match chitrango / rajkonna-kalo.
+    def norm(s: str) -> str:
+        return re.sub(r"\s+", "-", s.strip().lower())
+
+    cards = {norm(k): dict(v, slug=k) for k, v in cards.items()}
+    wanted = list(dict.fromkeys(norm(w) for w in wanted))
 
     restocked = []
     for slug in wanted:
@@ -128,11 +166,8 @@ def main() -> int:
         before = state.get(slug)
         print(f"{slug}: {before} -> {status}")
         if status == "available" and before in ("sold_out", "missing"):
-            restocked.append((card["name"], slug))
+            restocked.append((card["name"], card["slug"]))
         state[slug] = status
-
-    if "--test-alert" in sys.argv:
-        notify("khut.shop watcher test", "If you got this, alerts are working.")
 
     if restocked:
         lines = [f"{name}: {BASE}{slug}" for name, slug in restocked]
