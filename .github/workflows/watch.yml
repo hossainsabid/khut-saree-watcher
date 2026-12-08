@@ -2,7 +2,7 @@ name: khut.shop restock watcher
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # every 10 minutes (GitHub may delay runs a few minutes)
+    - cron: "*/5 * * * *"   # GitHub's minimum; each run checks once a minute for 5 minutes
   workflow_dispatch:
     inputs:
       test_alert:
@@ -20,21 +20,29 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install beautifulsoup4
-      - name: Check stock
+      - name: Check stock every minute for 5 minutes
         env:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: python watch.py ${{ inputs.test_alert && '--test-alert' || '' }}
+        run: |
+          ARGS="${{ inputs.test_alert && '--test-alert' || '' }}"
+          for i in 1 2 3 4 5; do
+            echo "--- check $i ---"
+            python watch.py $ARGS || echo "check $i failed, trying again next minute"
+            ARGS=""   # only send the test email once
+            if [ "$i" -lt 5 ]; then sleep 60; fi
+          done
       - name: Save state
         run: |
           git config user.name "stock-watcher"
           git config user.email "stock-watcher@users.noreply.github.com"
           git add state.json
-          git diff --cached --quiet || (git commit -m "Update stock state" && git pull --rebase && git push)
+          git diff --cached --quiet || (git commit -m "Update stock state" && git push || (git pull --rebase && git push))
