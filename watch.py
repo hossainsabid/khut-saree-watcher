@@ -67,8 +67,9 @@ def parse_cards(html: str) -> dict:
         if prev is None:
             out[slug] = {"name": name or slug, "sold_out": sold_out}
         else:
-            # Same product linked more than once (image, title, button): sold out if any says so.
-            prev["sold_out"] = prev["sold_out"] or sold_out
+            # Same product listed more than once: count it as available if any listing is,
+            # so the status doesn't flip back and forth when the listing order changes.
+            prev["sold_out"] = prev["sold_out"] and sold_out
             if name and prev["name"] == slug:
                 prev["name"] = name
     return out
@@ -78,10 +79,13 @@ def scan_all() -> dict:
     seen = {}
     for page in range(1, MAX_PAGES + 1):
         cards = parse_cards(fetch(f"{CATEGORY_URL}?page={page}"))
-        new = {k: v for k, v in cards.items() if k not in seen}
-        if not new:
-            break
-        seen.update(new)
+        if not any(k not in seen for k in cards):
+            break  # past the last page
+        for k, v in cards.items():
+            if k in seen:  # listed on more than one page: available if any listing is
+                seen[k]["sold_out"] = seen[k]["sold_out"] and v["sold_out"]
+            else:
+                seen[k] = v
         time.sleep(1)  # be polite to the shop's server
     return seen
 
@@ -155,26 +159,55 @@ def main() -> int:
 
     cards = {norm(k): dict(v, slug=k) for k, v in cards.items()}
     wanted = list(dict.fromkeys(norm(w) for w in wanted))
+    watch_all = "*" in wanted
 
-    restocked = []
-    for slug in wanted:
-        card = cards.get(slug)
-        if card is None:
-            status = "missing"  # not listed in this category right now
-        else:
+    restocked, new_items = [], []
+    if watch_all:
+        # Watch the whole saree section: any sold out -> available, and any brand-new product.
+        first_run = not state.get("_watch_all_ready")
+        for slug, card in cards.items():
             status = "sold_out" if card["sold_out"] else "available"
-        before = state.get(slug)
-        print(f"{slug}: {before} -> {status}")
-        if status == "available" and before in ("sold_out", "missing"):
-            restocked.append((card["name"], card["slug"]))
-        state[slug] = status
+            before = state.get(slug)
+            if before != status:
+                print(f"{slug}: {before} -> {status}")
+            if not first_run:
+                if before is None:
+                    new_items.append((card["name"], card["slug"], status))
+                elif status == "available" and before in ("sold_out", "missing"):
+                    restocked.append((card["name"], card["slug"]))
+            state[slug] = status
+        # Products not seen this time keep their last status, so a page that loads
+        # oddly once can't cause a flood of "new" or "restocked" emails next time.
+        if first_run:
+            state["_watch_all_ready"] = True
+            print(f"Watching all {len(cards)} products from now on (no alerts on this first check).")
+    else:
+        for slug in wanted:
+            card = cards.get(slug)
+            if card is None:
+                status = "missing"  # not listed in this category right now
+            else:
+                status = "sold_out" if card["sold_out"] else "available"
+            before = state.get(slug)
+            print(f"{slug}: {before} -> {status}")
+            if status == "available" and before in ("sold_out", "missing"):
+                restocked.append((card["name"], card["slug"]))
+            state[slug] = status
 
-    if restocked:
-        lines = [f"{name}: {BASE}{slug}" for name, slug in restocked]
-        notify(
-            f"Back in stock on khut.shop: {', '.join(n for n, _ in restocked)}",
-            "Now available:\n" + "\n".join(lines),
-        )
+    if restocked or new_items:
+        parts, sections = [], []
+        if restocked:
+            parts.append(f"{len(restocked)} back in stock")
+            sections.append("Back in stock:\n" + "\n".join(f"  {n}: {BASE}{s}" for n, s in restocked))
+        if new_items:
+            parts.append(f"{len(new_items)} new")
+            sections.append("New on the shop:\n" + "\n".join(
+                f"  {n}{' (listed as sold out)' if st == 'sold_out' else ''}: {BASE}{s}"
+                for n, s, st in new_items))
+        names = ", ".join([n for n, _ in restocked] + [n for n, _, _ in new_items])
+        if len(names) > 80:
+            names = names[:77] + "..."
+        notify(f"khut.shop sarees: {' and '.join(parts)} ({names})", "\n\n".join(sections))
 
     STATE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
     return 0
